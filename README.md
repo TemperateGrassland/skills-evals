@@ -4,13 +4,14 @@ Experiments that measure what the [sdlc-skills](https://github.com/TemperateGras
 
 ## Token cost experiment
 
-The experiment compares three arms on the same writing tasks:
+The experiment compares four arms on the same writing tasks:
 
 | Arm | What changes |
 |---|---|
 | `baseline` | Nothing. Claude Code runs with its default prompt. |
 | `prompt` | The run adds `--append-system-prompt "Use ASD-STE100."` |
-| `skill` | The run loads the `sdlc-skills` plugin with `--plugin-dir`. |
+| `skill` | The run loads the `sdlc-skills` plugin with `--plugin-dir`. The model decides if it invokes the skill. |
+| `skill-forced` | The run loads the plugin and adds a system prompt line that tells the model to invoke the skill before it writes. Use this arm to measure the real effect of the skill. |
 
 Each run is a fresh headless session. The harness uses `--bare`, a new empty `CLAUDE_CONFIG_DIR`, an empty working directory and `--no-session-persistence`. Your own `CLAUDE.md`, plugins and skills do not leak into any arm. All arms get the same tool set, which is only the `Skill` tool.
 
@@ -28,12 +29,23 @@ export ANTHROPIC_API_KEY=...
 python3 scripts/run.py --dry-run
 # Smoke test: 1 task, 1 repeat, 3 runs.
 python3 scripts/run.py --tasks 06-commit-message --repeats 1 --out results-smoke
-# Full run: 6 tasks x 3 arms x 5 repeats = 90 runs.
+# Full run: 6 tasks x 4 arms x 5 repeats = 120 runs.
 python3 scripts/run.py --repeats 5 --model claude-sonnet-5-5 --plugin-ref <commit-sha>
 python3 scripts/report.py results
 ```
 
-`run.py` appends to `results/runs.csv` and skips runs that already succeeded, so you can stop it and start it again. Pin `--plugin-ref` to a commit of the skills repository so that you can repeat the experiment. Use `--plugin-dir` to test a local copy of the plugin before you push it.
+`run.py` appends to `results/runs.csv` and skips runs that already succeeded, so you can stop it and start it again.
+
+### Rerun only the skill arms
+
+Use `--arms` to run a subset and add the rows to the same results:
+
+```sh
+python3 scripts/run.py --arms skill skill-forced --repeats 5 --plugin-ref <commit-sha>
+python3 scripts/report.py results
+```
+
+The skill arms are labelled with the skills commit, for example `skill@a1b17b9`. Runs against a new commit do not replace older rows, so the report shows each skill version as its own column. Rows from the first version of this harness have no commit label and show as `skill`. Pin `--plugin-ref` to a commit of the skills repository so that you can repeat the experiment. Use `--plugin-dir` to test a local copy of the plugin before you push it.
 
 ### Outputs
 
@@ -56,7 +68,7 @@ These metrics are heuristics, not a full ASD-STE100 checker. Read a sample of `r
 
 ### Check that the skill loaded
 
-`skill_available` is true when the init event lists `agent-writing-style`. `skill_invoked` is true when the model called the `Skill` tool for it. If the model does not invoke the skill, the `skill` arm measures only the cost of the skill description in the prompt. The report gives both counts.
+`skill_available` is true when the init event lists `agent-writing-style`. `skill_invoked` is true when the model called the `Skill` tool for it. If the model does not invoke the skill, the `skill` arm measures only the cost of the skill description in the prompt. The report gives both counts for each skill arm, and medians over only the runs that invoked the skill.
 
 ### Tasks
 

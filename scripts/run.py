@@ -5,6 +5,9 @@ Arms:
   baseline  no custom prompt
   prompt    --append-system-prompt "Use ASD-STE100."
   skill     the sdlc-skills plugin loaded with --plugin-dir
+  skill-forced
+            the plugin, plus a system prompt line that tells the model to
+            invoke the skill before it writes
 
 Every run is a fresh, isolated headless session: --bare, a new empty
 CLAUDE_CONFIG_DIR, an empty working directory and no session persistence.
@@ -29,9 +32,12 @@ from metrics import score  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILL_NAME = "agent-writing-style"
-ARMS = ("baseline", "prompt", "skill")
+ARMS = ("baseline", "prompt", "skill", "skill-forced")
+SKILL_ARMS = ("skill", "skill-forced")
+FORCE_TEXT = ("Before you write anything, invoke the sdlc-skills:agent-writing-style "
+              "skill with the Skill tool. Then follow it.")
 FIELDS = [
-    "run_id", "task", "arm", "repeat", "model", "ok", "error",
+    "run_id", "task", "arm", "variant", "plugin_ref", "repeat", "model", "ok", "error",
     "skill_available", "skill_invoked",
     "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
     "output_tokens", "total_input_tokens", "total_cost_usd",
@@ -43,20 +49,31 @@ FIELDS = [
 ]
 
 
-def get_plugin_dir(args) -> Path:
+def get_plugin_dir(args) -> tuple[Path, str]:
+    """Return the plugin directory and a short label for its version."""
     if args.plugin_dir:
-        return Path(args.plugin_dir).resolve()
-    cache = ROOT / ".cache" / f"skills-{args.plugin_ref}"
+        return Path(args.plugin_dir).resolve(), "local"
+    cache = ROOT / ".cache" / "skills"
     if not cache.exists():
         cache.parent.mkdir(exist_ok=True)
         subprocess.run(
             ["git", "clone", "--quiet", args.skills_repo, str(cache)], check=True
         )
-        subprocess.run(
-            ["git", "-C", str(cache), "checkout", "--quiet", args.plugin_ref],
-            check=True,
-        )
-    return cache / "plugins" / "sdlc-skills"
+    git = ["git", "-C", str(cache)]
+    subprocess.run(git + ["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                   check=True)
+    ref = args.plugin_ref
+    if subprocess.run(git + ["rev-parse", "--verify", "--quiet", f"origin/{ref}"],
+                      capture_output=True).returncode == 0:
+        ref = f"origin/{ref}"
+    subprocess.run(git + ["checkout", "--quiet", "--detach", ref], check=True)
+    sha = subprocess.run(git + ["rev-parse", "--short=7", "HEAD"], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    return cache / "plugins" / "sdlc-skills", sha
+
+
+def variant_of(arm, plugin_label):
+    return f"{arm}@{plugin_label}" if arm in SKILL_ARMS else arm
 
 
 def build_cmd(arm, prompt, args, plugin_dir):
@@ -74,8 +91,10 @@ def build_cmd(arm, prompt, args, plugin_dir):
         cmd += ["--effort", args.effort]
     if arm == "prompt":
         cmd += ["--append-system-prompt", args.prompt_text]
-    elif arm == "skill":
+    elif arm in SKILL_ARMS:
         cmd += ["--plugin-dir", str(plugin_dir)]
+        if arm == "skill-forced":
+            cmd += ["--append-system-prompt", args.force_text]
     return cmd
 
 
@@ -103,11 +122,18 @@ def parse_stream(lines):
     return result, available, invoked
 
 
-def run_one(job, args, plugin_dir, out_dir):
+def run_id_of(job, plugin_label):
+    return f"{job['task']}__{variant_of(job['arm'], plugin_label)}__r{job['repeat']}"
+
+
+def run_one(job, args, plugin_dir, plugin_label, out_dir):
     task_name, arm, rep = job["task"], job["arm"], job["repeat"]
-    run_id = f"{task_name}__{arm}__r{rep}"
+    run_id = run_id_of(job, plugin_label)
     prompt = (ROOT / "tasks" / f"{task_name}.md").read_text()
-    row = {"run_id": run_id, "task": task_name, "arm": arm, "repeat": rep,
+    row = {"run_id": run_id, "task": task_name, "arm": arm,
+           "variant": variant_of(arm, plugin_label),
+           "plugin_ref": plugin_label if arm in SKILL_ARMS else "",
+           "repeat": rep,
            "model": args.model, "ok": False, "error": ""}
     with tempfile.TemporaryDirectory() as cfg, tempfile.TemporaryDirectory() as cwd:
         env = dict(os.environ, CLAUDE_CONFIG_DIR=cfg)
@@ -153,10 +179,13 @@ def main():
                    help="pin one model for all arms (default: %(default)s)")
     p.add_argument("--effort", default=None, help="optional --effort level")
     p.add_argument("--repeats", type=int, default=3)
-    p.add_argument("--arms", nargs="+", default=list(ARMS), choices=ARMS)
+    p.add_argument("--arms", nargs="+", default=list(ARMS), choices=ARMS,
+                   help="arms to run (default: all). Example: --arms skill skill-forced")
     p.add_argument("--tasks", nargs="*", default=None,
                    help="task names without .md (default: all in tasks/)")
     p.add_argument("--prompt-text", default="Use ASD-STE100.")
+    p.add_argument("--force-text", default=FORCE_TEXT,
+                   help="system prompt line for the skill-forced arm")
     p.add_argument("--skills-repo", default="https://github.com/TemperateGrassland/skills")
     p.add_argument("--plugin-ref", default="main",
                    help="git ref of the skills repo to test (pin a commit for repeatable runs)")
@@ -184,11 +213,23 @@ def main():
     done = set()
     if csv_path.exists():
         with csv_path.open() as f:
-            done = {r["run_id"] for r in csv.DictReader(f) if r["ok"] == "True"}
-    jobs = [j for j in jobs if f"{j['task']}__{j['arm']}__r{j['repeat']}" not in done]
+            reader = csv.DictReader(f)
+            old_rows, old_fields = list(reader), reader.fieldnames
+        if old_fields != FIELDS:  # results from an older harness: add new columns
+            for r in old_rows:
+                r.setdefault("variant", r["arm"])
+                r.setdefault("plugin_ref", "")
+            with csv_path.open("w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(old_rows)
+        done = {r["run_id"] for r in old_rows if r["ok"] == "True"}
 
-    plugin_dir = get_plugin_dir(args) if "skill" in args.arms else None
-    print(f"{len(jobs)} runs to do ({len(done)} already done). Model: {args.model}.")
+    plugin_dir, plugin_label = (get_plugin_dir(args) if set(args.arms) & set(SKILL_ARMS)
+                                else (None, ""))
+    jobs = [j for j in jobs if run_id_of(j, plugin_label) not in done]
+    print(f"{len(jobs)} runs to do ({len(done)} already done). Model: {args.model}."
+          + (f" Plugin: {plugin_label}." if plugin_label else ""))
     if args.dry_run:
         for arm in args.arms:
             print(" ".join(build_cmd(arm, "<task>", args, plugin_dir)))
@@ -201,7 +242,7 @@ def main():
         w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         if new_file:
             w.writeheader()
-        futures = [pool.submit(run_one, j, args, plugin_dir, out_dir) for j in jobs]
+        futures = [pool.submit(run_one, j, args, plugin_dir, plugin_label, out_dir) for j in jobs]
         for i, fut in enumerate(as_completed(futures), 1):
             row = fut.result()
             w.writerow(row)

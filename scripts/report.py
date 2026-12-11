@@ -61,10 +61,11 @@ def main():
     with (out_dir / "runs.csv").open() as f:
         rows = list(csv.DictReader(f))
     ok = [r for r in rows if r["ok"] == "True"]
-    arms = [a for a in ("baseline", "prompt", "skill") if any(r["arm"] == a for r in ok)]
     by_arm = defaultdict(list)
     for r in ok:
-        by_arm[r["arm"]].append(r)
+        by_arm[r.get("variant") or r["arm"]].append(r)
+    fixed = [a for a in ("baseline", "prompt") if a in by_arm]
+    arms = fixed + sorted(a for a in by_arm if a not in fixed)
 
     lines = ["# Skill token cost experiment", ""]
     models = sorted({r["model"] for r in ok})
@@ -82,17 +83,26 @@ def main():
         table(by_arm, arms, QUALITY_COLS),
         "",
     ]
-    if by_arm.get("skill"):
-        used = sum(r["skill_invoked"] == "True" for r in by_arm["skill"])
-        avail = sum(r["skill_available"] == "True" for r in by_arm["skill"])
-        lines += [
-            "## Skill loading",
-            "",
-            f"The skill was available in {avail} of {len(by_arm['skill'])} skill-arm runs "
-            f"and the model invoked it in {used}. A run where the model did not invoke "
-            "the skill measures only the cost of the skill description in the prompt.",
-            "",
-        ]
+    skill_arms = [a for a in arms if a.startswith("skill")]
+    if skill_arms:
+        lines += ["## Skill loading", "",
+                  "A run where the model did not invoke the skill measures only the cost "
+                  "of the skill description in the prompt. The `@` suffix is the skills "
+                  "commit that the run used.", "",
+                  "| Arm | Runs | Skill available | Skill invoked |", "|---|---|---|---|"]
+        for a in skill_arms:
+            rs = by_arm[a]
+            avail = sum(r["skill_available"] == "True" for r in rs)
+            used = sum(r["skill_invoked"] == "True" for r in rs)
+            lines.append(f"| {a} | {len(rs)} | {avail} | {used} |")
+        lines.append("")
+        invoked = {a: [r for r in by_arm[a] if r["skill_invoked"] == "True"] for a in skill_arms}
+        invoked = {a: rs for a, rs in invoked.items() if rs}
+        if invoked:
+            lines += ["Medians over only the runs where the model invoked the skill:", "",
+                      table(invoked, list(invoked),
+                            [c for c in COST_COLS if c[0] != "duration_ms"] + QUALITY_COLS[:4]),
+                      ""]
     lines += ["## Cost per task (median USD)", "",
               "| Task | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
     for t in tasks:

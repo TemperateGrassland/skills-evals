@@ -11,7 +11,7 @@ The experiment compares four arms on the same writing tasks:
 | `baseline` | Nothing. Claude Code runs with its default prompt. |
 | `prompt` | The run adds `--append-system-prompt "Use ASD-STE100."` |
 | `skill` | The run loads the `sdlc-skills` plugin with `--plugin-dir`. The model decides if it invokes the skill. |
-| `skill-forced` | The run loads the plugin and adds a system prompt line that tells the model to invoke the skill before it writes. Use this arm to measure the real effect of the skill. |
+| `skill-forced` | The run loads the plugin and starts the prompt with `/sdlc-skills:agent-writing-style`, so Claude Code loads the skill text before the model starts. Use this arm to measure the real effect of the skill. `--force-mode tool` instead tells the model to call the Skill tool. |
 
 Each run is a fresh headless session. The harness uses `--bare`, a new empty `CLAUDE_CONFIG_DIR`, an empty working directory and `--no-session-persistence`. Your own `CLAUDE.md`, plugins and skills do not leak into any arm. All arms get the same tool set, which is only the `Skill` tool.
 
@@ -46,6 +46,10 @@ python3 scripts/report.py results
 ```
 
 The skill arms are labelled with the skills commit, for example `skill@a1b17b9`. Runs against a new commit do not replace older rows, so the report shows each skill version as its own column. Rows from the first version of this harness have no commit label and show as `skill`. Pin `--plugin-ref` to a commit of the skills repository so that you can repeat the experiment. Use `--plugin-dir` to test a local copy of the plugin before you push it.
+
+### Runs with no document
+
+A run counts only if its result has at least 40 words. A shorter run is marked `ok=False` with the reason, and the report lists it under "Failed runs" with the start of its result text. `run.py` checks older rows in `runs.csv` the same way, so the next call with the same arms runs them again. You do not need to delete rows by hand.
 
 ### Outputs
 

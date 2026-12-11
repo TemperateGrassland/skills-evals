@@ -7,6 +7,9 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run import check_output  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 COST_COLS = [
     ("total_input_tokens", "Input tokens (all)"),
@@ -60,6 +63,11 @@ def main():
     out_dir = ROOT / (sys.argv[1] if len(sys.argv) > 1 else "results")
     with (out_dir / "runs.csv").open() as f:
         rows = list(csv.DictReader(f))
+    for r in rows:  # also catch rows that an older harness accepted
+        if r["ok"] == "True":
+            good, err = check_output(r)
+            if not good:
+                r["ok"], r["error"] = "False", err
     ok = [r for r in rows if r["ok"] == "True"]
     by_arm = defaultdict(list)
     for r in ok:
@@ -109,10 +117,17 @@ def main():
         cells = [fmt(median([r for r in by_arm[a] if r["task"] == t], "total_cost_usd"),
                      "total_cost_usd") for a in arms]
         lines.append(f"| {t} | " + " | ".join(cells) + " |")
-    failed = [r for r in rows if r["ok"] != "True"]
+    ok_ids = {r["run_id"] for r in ok}
+    failed = [r for r in rows if r["ok"] != "True" and r["run_id"] not in ok_ids]
     if failed:
-        lines += ["", "## Failed runs", ""]
-        lines += [f"- {r['run_id']}: {r['error'][:160]}" for r in failed]
+        lines += ["", "## Failed runs", "",
+                  "These runs are not in the medians above. The next `run.py` call "
+                  "with the same arms runs them again.", "",
+                  "| Run | Output tokens | Error | Start of result |", "|---|---|---|---|"]
+        for r in failed:
+            head = (r.get("result_head") or "").replace("|", "/")[:80]
+            lines.append(f"| {r['run_id']} | {r.get('output_tokens') or '-'} | "
+                         f"{r['error'][:120]} | {head} |")
     (out_dir / "report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 

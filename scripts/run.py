@@ -6,8 +6,11 @@ Arms:
   prompt    --append-system-prompt "Use ASD-STE100."
   skill     the sdlc-skills plugin loaded with --plugin-dir
   skill-forced
-            the plugin, plus a system prompt line that tells the model to
-            invoke the skill before it writes
+            the plugin, with the skill forced into the run. The default
+            --force-mode slash starts the prompt with the skill's slash
+            command, so Claude Code loads the skill text before the model
+            starts. --force-mode tool instead adds a system prompt line that
+            tells the model to call the Skill tool.
 
 Every run is a fresh, isolated headless session: --bare, a new empty
 CLAUDE_CONFIG_DIR, an empty working directory and no session persistence.
@@ -34,14 +37,19 @@ ROOT = Path(__file__).resolve().parent.parent
 SKILL_NAME = "agent-writing-style"
 ARMS = ("baseline", "prompt", "skill", "skill-forced")
 SKILL_ARMS = ("skill", "skill-forced")
+SKILL_COMMAND = "/sdlc-skills:agent-writing-style"
+SKILL_MARKERS = ("# Agent writing style", SKILL_NAME)
 FORCE_TEXT = ("Before you write anything, invoke the sdlc-skills:agent-writing-style "
-              "skill with the Skill tool. Then follow it.")
+              "skill with the Skill tool. Then follow it and write the full document.")
+# A run whose result has fewer words than this did not write the document.
+MIN_WORDS = 40
 FIELDS = [
     "run_id", "task", "arm", "variant", "plugin_ref", "repeat", "model", "ok", "error",
     "skill_available", "skill_invoked",
     "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
     "output_tokens", "total_input_tokens", "total_cost_usd",
-    "num_turns", "duration_ms",
+    "num_turns", "duration_ms", "stop_reason", "terminal_reason",
+    "permission_denials", "result_head",
     "q_words", "q_sentences", "q_avg_sentence_len", "q_max_sentence_len",
     "q_pct_over_25", "q_pct_over_20", "q_passive_per_100_sent",
     "q_unexpanded_acronyms", "q_weasel_words", "q_non_ste_words",
@@ -77,6 +85,8 @@ def variant_of(arm, plugin_label):
 
 
 def build_cmd(arm, prompt, args, plugin_dir):
+    if arm == "skill-forced" and args.force_mode == "slash":
+        prompt = f"{SKILL_COMMAND}\n\n{prompt}"
     cmd = [
         args.claude_bin, "-p", prompt,
         "--bare",
@@ -93,7 +103,7 @@ def build_cmd(arm, prompt, args, plugin_dir):
         cmd += ["--append-system-prompt", args.prompt_text]
     elif arm in SKILL_ARMS:
         cmd += ["--plugin-dir", str(plugin_dir)]
-        if arm == "skill-forced":
+        if arm == "skill-forced" and args.force_mode == "tool":
             cmd += ["--append-system-prompt", args.force_text]
     return cmd
 
@@ -117,6 +127,12 @@ def parse_stream(lines):
                 if block.get("type") == "tool_use" and block.get("name") == "Skill":
                     if SKILL_NAME in json.dumps(block.get("input", {})):
                         invoked = True
+        elif ev.get("type") == "user":
+            # A slash command or a Skill tool result puts the skill text into
+            # a user message.
+            blob = json.dumps(ev.get("message", {}))
+            if any(m in blob for m in SKILL_MARKERS):
+                invoked = True
         elif ev.get("type") == "result":
             result = ev
     return result, available, invoked
@@ -165,11 +181,28 @@ def run_one(job, args, plugin_dir, plugin_label, out_dir):
     row["total_cost_usd"] = result.get("total_cost_usd")
     row["num_turns"] = result.get("num_turns")
     row["duration_ms"] = result.get("duration_ms")
+    row["stop_reason"] = result.get("stop_reason", "")
+    row["terminal_reason"] = result.get("terminal_reason", result.get("subtype", ""))
+    row["permission_denials"] = len(result.get("permission_denials") or [])
     text = result.get("result", "") or ""
+    row["result_head"] = " ".join(text.split())[:100]
     (out_dir / "outputs" / f"{run_id}.md").write_text(text)
     row.update(score(text))
-    row["ok"] = True
+    row["ok"], row["error"] = check_output(row)
     return row
+
+
+def check_output(row):
+    """A run counts only if it wrote a document. Returns (ok, error)."""
+    try:
+        n = int(float(row.get("q_words") or 0))
+    except ValueError:
+        n = 0
+    if n < MIN_WORDS:
+        return False, (f"no document: {n} words in result "
+                       f"(terminal_reason={row.get('terminal_reason') or '?'}, "
+                       f"permission_denials={row.get('permission_denials') or 0})")
+    return True, ""
 
 
 def main():
@@ -184,8 +217,10 @@ def main():
     p.add_argument("--tasks", nargs="*", default=None,
                    help="task names without .md (default: all in tasks/)")
     p.add_argument("--prompt-text", default="Use ASD-STE100.")
+    p.add_argument("--force-mode", choices=("slash", "tool"), default="slash",
+                   help="how the skill-forced arm forces the skill (default: %(default)s)")
     p.add_argument("--force-text", default=FORCE_TEXT,
-                   help="system prompt line for the skill-forced arm")
+                   help="system prompt line for --force-mode tool")
     p.add_argument("--skills-repo", default="https://github.com/TemperateGrassland/skills")
     p.add_argument("--plugin-ref", default="main",
                    help="git ref of the skills repo to test (pin a commit for repeatable runs)")
@@ -215,10 +250,15 @@ def main():
         with csv_path.open() as f:
             reader = csv.DictReader(f)
             old_rows, old_fields = list(reader), reader.fieldnames
-        if old_fields != FIELDS:  # results from an older harness: add new columns
-            for r in old_rows:
-                r.setdefault("variant", r["arm"])
-                r.setdefault("plugin_ref", "")
+        changed = old_fields != FIELDS  # an older harness wrote fewer columns
+        for r in old_rows:
+            r.setdefault("variant", r["arm"])
+            r.setdefault("plugin_ref", "")
+            if r["ok"] == "True":
+                ok, err = check_output(r)
+                if not ok:  # an older harness accepted a run with no document
+                    r["ok"], r["error"], changed = False, err, True
+        if changed:
             with csv_path.open("w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
                 w.writeheader()
